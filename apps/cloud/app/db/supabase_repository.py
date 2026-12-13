@@ -209,6 +209,13 @@ class SupabaseRepository(Repository):
         # diverge only in the copy `for_user` returns.
         self._service_client = self._client
 
+    def ping(self) -> bool:
+        # Service-role client: readiness is "the database answers", not "this
+        # caller can see a row". An empty table is ready; a transport or auth
+        # failure raises and `/health/ready` turns that into 503.
+        self._service_client.table("pw_workspaces").select("id").limit(1).execute()
+        return True
+
     def for_user(self, token: str) -> SupabaseRepository:
         """Return a *new* repository whose PostgREST calls carry the caller's
         JWT so RLS applies per request — for every table except the seven in

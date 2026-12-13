@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useState } from "react";
-import { CLOUD_API_URL } from "@/lib/config";
+import { openStageGeneration } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { parseSseLine, type SseParseState } from "@/lib/planner-sse";
 import type { GenerateDoneEvent, GenerateErrorEvent, StageKind } from "@/lib/types";
@@ -23,11 +23,7 @@ export function useStageGeneration(projectId: string) {
       setError(null);
 
       try {
-        const res = await fetch(`${CLOUD_API_URL}/projects/${projectId}/generate/${stage}`, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...authHeaders() },
-          body: JSON.stringify({ user_input: userInput }),
-        });
+        const res = await openStageGeneration(projectId, stage, userInput, authHeaders());
 
         if (!res.ok || !res.body) {
           const body = await res.json().catch(() => ({}));

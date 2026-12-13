@@ -14,6 +14,7 @@ import { cloud } from "./routes/cloud.ts";
 import { backups } from "./routes/backups.ts";
 import { registerTerminal } from "./routes/terminal.ts";
 import { startCloudSyncLoop } from "./sync/loop.ts";
+import { pingDatabase } from "./persistence/index.ts";
 import { isAllowedOrigin, isAuthorized, AUTH_TOKEN } from "./security.ts";
 
 const app = new Hono();
@@ -35,7 +36,13 @@ app.use(
 // the shell/UI make before the token round-trips). No-op in dev (token unset).
 if (AUTH_TOKEN) {
   app.use("*", async (c, next) => {
-    if (c.req.method === "OPTIONS" || c.req.path === "/engine/health") return next();
+    if (
+      c.req.method === "OPTIONS" ||
+      c.req.path === "/engine/health" ||
+      c.req.path === "/engine/health/live"
+    ) {
+      return next();
+    }
     const queryToken = new URL(c.req.url).searchParams.get("token");
     if (!isAuthorized(c.req.header("authorization"), queryToken)) {
       return c.json({ error: "unauthorized" }, 401);
@@ -44,7 +51,20 @@ if (AUTH_TOKEN) {
   });
 }
 
-app.get("/engine/health", (c) =>
+app.get("/engine/health", (c) => {
+  let persistence: "ok" | "error" = "ok";
+  try {
+    if (!pingDatabase()) persistence = "error";
+  } catch {
+    persistence = "error";
+  }
+  const ok = persistence === "ok";
+  return c.json(
+    { ok, version: "0.0.1", pid: process.pid, persistence },
+    ok ? 200 : 503,
+  );
+});
+app.get("/engine/health/live", (c) =>
   c.json({ ok: true, version: "0.0.1", pid: process.pid }),
 );
 

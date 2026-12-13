@@ -37,6 +37,7 @@ from app.api import (
 from app.config import Settings, get_settings
 from app.db.repository import InMemoryRepository, Repository
 from app.documents.storage import build_document_store
+from app.errors import install_domain_error_handlers
 from app.generation.managed import build_managed_connection, build_managed_embed_connection
 from app.generation.service import HttpGenerationProvider
 from app.integrations.github import HttpGithubClient
@@ -248,6 +249,7 @@ def create_app() -> FastAPI:
         summary="Thin sync + collaboration backend for the PromptWorkspace task graph.",
         lifespan=lifespan,
     )
+    install_domain_error_handlers(app)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,

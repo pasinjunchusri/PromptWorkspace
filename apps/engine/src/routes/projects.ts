@@ -5,7 +5,41 @@ import { mkdirSync, existsSync, readFileSync, readdirSync, statSync } from "node
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
-import { db, getAppState } from "../db.ts";
+import { getAppState } from "../persistence/index.ts";
+import {
+  approveAwaitingRequirements,
+  approveStage,
+  approveUnapprovedSpecs,
+  artifactExists,
+  clearUnapprovedScope,
+  clearUnapprovedSpecs,
+  deleteTasksForSpec,
+  failAgentRun,
+  getProject,
+  insertAgentRun,
+  insertCodeArtifact,
+  insertGitIntegration,
+  insertImplementRun,
+  insertProject,
+  insertRequirement,
+  insertSpecDocument,
+  insertStageStates,
+  insertTask,
+  latestRequirement,
+  latestSpec,
+  listCloudIntegrationRows,
+  listProjectsOrdered,
+  listTaggedTasks,
+  loadProjectGraph,
+  projectPathTaken,
+  setStageStatus,
+  setTaskStatus,
+  stageGatePassed,
+  succeedAgentRun,
+  succeedAgentRunWithEvidence,
+  taskForImplementation,
+  type ProjectRow,
+} from "../persistence/index.ts";
 import { connectionForRole, connectionForRoleStrict } from "./models.ts";
 import { parseTaskLines, runImplementation, runStage } from "../agent/loop.ts";
 import { runAgentTask } from "../agent/agent-runner.ts";
@@ -17,25 +51,8 @@ import { collidingRefs, refsForCommit, taskRefFromFeatureTag } from "../git/task
 
 export const projects = new Hono();
 
-type ProjectRow = { id: string; name: string; path: string };
-
-function getProject(id: string): ProjectRow | undefined {
-  return db
-    .prepare("SELECT id, name, path FROM projects WHERE id = ?")
-    .get(id) as ProjectRow | undefined;
-}
-
-function stageGatePassed(projectId: string, stage: string): boolean {
-  const row = db
-    .prepare("SELECT gate_passed FROM stage_states WHERE project_id = ? AND stage = ?")
-    .get(projectId, stage) as { gate_passed: number } | undefined;
-  return row?.gate_passed === 1;
-}
-
 function setStage(projectId: string, stage: string, status: string): void {
-  db.prepare(
-    "UPDATE stage_states SET status = ? WHERE project_id = ? AND stage = ?",
-  ).run(status, projectId, stage);
+  setStageStatus(projectId, stage, status);
 }
 
 // SSE `error` event payload: JSON so the desktop can pull out `kind` (7e) for
@@ -48,12 +65,8 @@ function sseErrorPayload(err: unknown): string {
 }
 
 projects.get("/engine/projects", (c) => {
-  const rows = db
-    .prepare("SELECT id, name, path, created_at FROM projects ORDER BY created_at")
-    .all() as { id: string; name: string; path: string; created_at: string }[];
-  const links = db
-    .prepare("SELECT project_id, config FROM integrations WHERE kind = 'cloud'")
-    .all() as { project_id: string; config: string | null }[];
+  const rows = listProjectsOrdered();
+  const links = listCloudIntegrationRows();
   const wsByProject = new Map<string, string>();
   // The cloud project id is recorded per-project in the same link config
   // (writeCloudLink stores { workspace_id, project_id }). Surfacing it lets the
@@ -116,21 +129,15 @@ function registerLocalProject(
 ): ProjectRow {
   const id = randomUUID();
   try {
-    db.prepare("INSERT INTO projects (id, name, path) VALUES (?, ?, ?)").run(id, name, resolvedPath);
+    insertProject(id, name, resolvedPath);
   } catch (err) {
     if (/UNIQUE constraint failed/i.test((err as Error).message)) {
       throw new ProjectCollisionError(resolvedPath);
     }
     throw err;
   }
-  const insertStage = db.prepare(
-    "INSERT INTO stage_states (project_id, stage, status) VALUES (?, ?, 'not_started')",
-  );
-  for (const stage of ["scope", "spec", "skill"]) insertStage.run(id, stage);
-
-  db.prepare(
-    "INSERT INTO integrations (id, project_id, kind, required, config) VALUES (?, ?, 'git', 1, ?)",
-  ).run(randomUUID(), id, gitConfig ? JSON.stringify(gitConfig) : null);
+  insertStageStates(id);
+  insertGitIntegration(randomUUID(), id, gitConfig ? JSON.stringify(gitConfig) : null);
 
   return { id, name, path: resolvedPath };
 }
@@ -143,8 +150,7 @@ export function createLocalProjectShell(name: string, path?: string): ProjectRow
   const slug = name.trim().replace(/[^\w-]+/g, "-").toLowerCase();
   const resolvedPath = path ?? join(homedir(), "PromptWorkspace-Projects", slug);
 
-  const dup = db.prepare("SELECT id FROM projects WHERE path = ?").get(resolvedPath);
-  if (dup) throw new ProjectCollisionError(resolvedPath);
+  if (projectPathTaken(resolvedPath)) throw new ProjectCollisionError(resolvedPath);
 
   mkdirSync(resolvedPath, { recursive: true });
   if (!existsSync(join(resolvedPath, ".git"))) {
@@ -194,8 +200,7 @@ export function cloneLocalProjectShell(name: string, repoUrl: string, path?: str
   const slug = name.trim().replace(/[^\w-]+/g, "-").toLowerCase();
   const resolvedPath = path ?? join(homedir(), "PromptWorkspace-Projects", slug);
 
-  const dup = db.prepare("SELECT id FROM projects WHERE path = ?").get(resolvedPath);
-  if (dup) throw new ProjectCollisionError(resolvedPath);
+  if (projectPathTaken(resolvedPath)) throw new ProjectCollisionError(resolvedPath);
   if (isNonEmptyDir(resolvedPath)) throw new ProjectCollisionError(resolvedPath);
 
   try {
@@ -274,41 +279,6 @@ projects.post("/engine/projects", async (c) => {
   return c.json(project);
 });
 
-// Refine-before-approve (business surface): regenerating a stage replaces its
-// unapproved draft instead of stacking a new one, so a business user can
-// iterate on Scope/Spec until they approve. Approved records are never touched.
-function clearSpecChildren(specId: string): void {
-  const tasks = db.prepare("SELECT id FROM tasks WHERE spec_id = ?").all(specId) as {
-    id: string;
-  }[];
-  for (const t of tasks) {
-    db.prepare("DELETE FROM acceptance_criteria WHERE task_id = ?").run(t.id);
-    db.prepare("DELETE FROM artifacts WHERE task_id = ?").run(t.id);
-    db.prepare("UPDATE agent_runs SET task_id = NULL WHERE task_id = ?").run(t.id);
-  }
-  db.prepare("DELETE FROM tasks WHERE spec_id = ?").run(specId);
-}
-
-function clearUnapprovedSpecs(requirementId: string): void {
-  const specs = db
-    .prepare("SELECT id FROM spec_documents WHERE requirement_id = ? AND approved_by IS NULL")
-    .all(requirementId) as { id: string }[];
-  for (const s of specs) clearSpecChildren(s.id);
-  db.prepare(
-    "DELETE FROM spec_documents WHERE requirement_id = ? AND approved_by IS NULL",
-  ).run(requirementId);
-}
-
-function clearUnapprovedScope(projectId: string): void {
-  const reqs = db
-    .prepare("SELECT id FROM requirements WHERE project_id = ? AND status = 'awaiting_approval'")
-    .all(projectId) as { id: string }[];
-  for (const r of reqs) {
-    clearUnapprovedSpecs(r.id);
-    db.prepare("DELETE FROM requirements WHERE id = ?").run(r.id);
-  }
-}
-
 function withFeedback(base: string, feedback?: string): string {
   if (!feedback?.trim()) return base;
   return `${base}\n\nREVISION REQUESTED by the reviewer — revise accordingly:\n${feedback.trim()}`;
@@ -347,9 +317,7 @@ projects.post("/engine/projects/:id/constitution", async (c) => {
   if (!conn) return c.json({ error: "no verified model connection for role: plan" }, 409);
 
   const runId = randomUUID();
-  db.prepare(
-    "INSERT INTO agent_runs (id, project_id, model_connection_id, action, input_ref, status) VALUES (?, ?, ?, 'constitution', ?, 'running')",
-  ).run(runId, project.id, conn.id, (principles ?? "").slice(0, 2000));
+  insertAgentRun(runId, project.id, conn.id, "constitution", (principles ?? "").slice(0, 2000));
 
   return streamSSE(c, async (stream) => {
     try {
@@ -359,19 +327,13 @@ projects.post("/engine/projects/:id/constitution", async (c) => {
       const out = await runStage("constitution", conn, project.path, input, (d) => {
         void stream.writeSSE({ event: "delta", data: d });
       });
-      db.prepare("UPDATE agent_runs SET status = 'succeeded', output_ref = ? WHERE id = ?").run(
-        out.files[0].path,
-        runId,
-      );
+      succeedAgentRun(runId, out.files[0].path);
       await stream.writeSSE({
         event: "done",
         data: JSON.stringify({ files: out.files.map((f) => f.path), content: out.files[0].content }),
       });
     } catch (err) {
-      db.prepare("UPDATE agent_runs SET status = 'failed', evidence = ? WHERE id = ?").run(
-        (err as Error).message,
-        runId,
-      );
+      failAgentRun(runId, (err as Error).message);
       await stream.writeSSE({ event: "error", data: sseErrorPayload(err) });
     }
   });
@@ -390,9 +352,7 @@ projects.post("/engine/projects/:id/scope", async (c) => {
   if (!conn) return c.json({ error: "no verified model connection for role: plan" }, 409);
 
   const runId = randomUUID();
-  db.prepare(
-    "INSERT INTO agent_runs (id, project_id, model_connection_id, action, input_ref, status) VALUES (?, ?, ?, 'scope.specify', ?, 'running')",
-  ).run(runId, project.id, conn.id, description.slice(0, 2000));
+  insertAgentRun(runId, project.id, conn.id, "scope.specify", description.slice(0, 2000));
   setStage(project.id, "scope", "running");
 
   return streamSSE(c, async (stream) => {
@@ -410,12 +370,12 @@ projects.post("/engine/projects/:id/scope", async (c) => {
       // so a failed regenerate never destroys the reviewer's current draft.
       clearUnapprovedScope(project.id);
       const reqId = randomUUID();
-      db.prepare(
-        "INSERT INTO requirements (id, project_id, title, description, status) VALUES (?, ?, ?, ?, 'awaiting_approval')",
-      ).run(reqId, project.id, out.title, description);
-      db.prepare(
-        "UPDATE agent_runs SET status = 'succeeded', output_ref = ?, evidence = ? WHERE id = ?",
-      ).run(out.files[0].path, `files: ${out.files.map((f) => f.path).join(", ")}`, runId);
+      insertRequirement(reqId, project.id, out.title, description);
+      succeedAgentRunWithEvidence(
+        runId,
+        out.files[0].path,
+        `files: ${out.files.map((f) => f.path).join(", ")}`,
+      );
       setStage(project.id, "scope", "awaiting_approval");
       await stream.writeSSE({
         event: "done",
@@ -427,10 +387,7 @@ projects.post("/engine/projects/:id/scope", async (c) => {
         }),
       });
     } catch (err) {
-      db.prepare("UPDATE agent_runs SET status = 'failed', evidence = ? WHERE id = ?").run(
-        (err as Error).message,
-        runId,
-      );
+      failAgentRun(runId, (err as Error).message);
       setStage(project.id, "scope", "failed");
       await stream.writeSSE({ event: "error", data: sseErrorPayload(err) });
     }
@@ -444,20 +401,14 @@ projects.post("/engine/projects/:id/spec", async (c) => {
     return c.json({ error: "scope must be approved before running spec" }, 409);
   }
   const { feedback } = await c.req.json<{ feedback?: string }>().catch(() => ({}) as { feedback?: string });
-  const requirement = db
-    .prepare(
-      "SELECT id, title, description FROM requirements WHERE project_id = ? ORDER BY created_at DESC LIMIT 1",
-    )
-    .get(project.id) as { id: string; title: string; description: string } | undefined;
+  const requirement = latestRequirement(project.id);
   if (!requirement) return c.json({ error: "no requirement found — run scope first" }, 409);
 
   const conn = connectionForRole("plan");
   if (!conn) return c.json({ error: "no verified model connection for role: plan" }, 409);
 
   const runId = randomUUID();
-  db.prepare(
-    "INSERT INTO agent_runs (id, project_id, model_connection_id, action, input_ref, status) VALUES (?, ?, ?, 'spec.plan', ?, 'running')",
-  ).run(runId, project.id, conn.id, requirement.id);
+  insertAgentRun(runId, project.id, conn.id, "spec.plan", requirement.id);
   setStage(project.id, "spec", "running");
 
   return streamSSE(c, async (stream) => {
@@ -475,12 +426,12 @@ projects.post("/engine/projects/:id/spec", async (c) => {
       // replace prior unapproved plan only after this one succeeded
       clearUnapprovedSpecs(requirement.id);
       const specId = randomUUID();
-      db.prepare(
-        "INSERT INTO spec_documents (id, requirement_id, content, version) VALUES (?, ?, ?, 1)",
-      ).run(specId, requirement.id, out.files[0].content);
-      db.prepare(
-        "UPDATE agent_runs SET status = 'succeeded', output_ref = ?, evidence = ? WHERE id = ?",
-      ).run(out.files[0].path, `files: ${out.files.map((f) => f.path).join(", ")}`, runId);
+      insertSpecDocument(specId, requirement.id, out.files[0].content);
+      succeedAgentRunWithEvidence(
+        runId,
+        out.files[0].path,
+        `files: ${out.files.map((f) => f.path).join(", ")}`,
+      );
       setStage(project.id, "spec", "awaiting_approval");
       await stream.writeSSE({
         event: "done",
@@ -491,10 +442,7 @@ projects.post("/engine/projects/:id/spec", async (c) => {
         }),
       });
     } catch (err) {
-      db.prepare("UPDATE agent_runs SET status = 'failed', evidence = ? WHERE id = ?").run(
-        (err as Error).message,
-        runId,
-      );
+      failAgentRun(runId, (err as Error).message);
       setStage(project.id, "spec", "failed");
       await stream.writeSSE({ event: "error", data: sseErrorPayload(err) });
     }
@@ -509,22 +457,14 @@ projects.post("/engine/projects/:id/tasks", async (c) => {
   if (!stageGatePassed(project.id, "spec")) {
     return c.json({ error: "spec must be approved before generating tasks" }, 409);
   }
-  const spec = db
-    .prepare(
-      `SELECT sd.id, sd.content, r.title FROM spec_documents sd
-       JOIN requirements r ON r.id = sd.requirement_id
-       WHERE r.project_id = ? ORDER BY sd.created_at DESC LIMIT 1`,
-    )
-    .get(project.id) as { id: string; content: string; title: string } | undefined;
+  const spec = latestSpec(project.id);
   if (!spec) return c.json({ error: "no spec document found — run spec first" }, 409);
 
   const conn = connectionForRole("plan");
   if (!conn) return c.json({ error: "no verified model connection for role: plan" }, 409);
 
   const runId = randomUUID();
-  db.prepare(
-    "INSERT INTO agent_runs (id, project_id, model_connection_id, action, input_ref, status) VALUES (?, ?, ?, 'skill.tasks', ?, 'running')",
-  ).run(runId, project.id, conn.id, spec.id);
+  insertAgentRun(runId, project.id, conn.id, "skill.tasks", spec.id);
   setStage(project.id, "skill", "running");
 
   return streamSSE(c, async (stream) => {
@@ -540,16 +480,20 @@ projects.post("/engine/projects/:id/tasks", async (c) => {
       if (parsed.length === 0) {
         throw new Error("tasks document contained no parseable '- [ ] T###' checklist lines");
       }
-      db.prepare("DELETE FROM tasks WHERE spec_id = ?").run(spec.id);
-      const insert = db.prepare(
-        "INSERT INTO tasks (id, spec_id, title, status, feature_tag) VALUES (?, ?, ?, 'todo', ?)",
-      );
+      deleteTasksForSpec(spec.id);
       for (const task of parsed) {
-        insert.run(randomUUID(), spec.id, task.title, task.parallel ? `${task.ref} [P]` : task.ref);
+        insertTask(
+          randomUUID(),
+          spec.id,
+          task.title,
+          task.parallel ? `${task.ref} [P]` : task.ref,
+        );
       }
-      db.prepare(
-        "UPDATE agent_runs SET status = 'succeeded', output_ref = ?, evidence = ? WHERE id = ?",
-      ).run(out.files[0].path, `${parsed.length} tasks parsed from ${out.files[0].path}`, runId);
+      succeedAgentRunWithEvidence(
+        runId,
+        out.files[0].path,
+        `${parsed.length} tasks parsed from ${out.files[0].path}`,
+      );
       setStage(project.id, "skill", "tasks_generated");
       await stream.writeSSE({
         event: "done",
@@ -561,10 +505,7 @@ projects.post("/engine/projects/:id/tasks", async (c) => {
         }),
       });
     } catch (err) {
-      db.prepare("UPDATE agent_runs SET status = 'failed', evidence = ? WHERE id = ?").run(
-        (err as Error).message,
-        runId,
-      );
+      failAgentRun(runId, (err as Error).message);
       setStage(project.id, "skill", "failed");
       await stream.writeSSE({ event: "error", data: sseErrorPayload(err) });
     }
@@ -601,27 +542,7 @@ function repoSnapshot(projectPath: string): string {
 }
 
 projects.post("/engine/tasks/:taskId/run", async (c) => {
-  const task = db
-    .prepare(
-      `SELECT t.id, t.title, t.feature_tag, sd.content AS spec_content,
-              r.title AS requirement_title, p.id AS project_id, p.path AS project_path
-       FROM tasks t
-       JOIN spec_documents sd ON sd.id = t.spec_id
-       JOIN requirements r ON r.id = sd.requirement_id
-       JOIN projects p ON p.id = r.project_id
-       WHERE t.id = ?`,
-    )
-    .get(c.req.param("taskId")) as
-    | {
-        id: string;
-        title: string;
-        feature_tag: string | null;
-        spec_content: string;
-        requirement_title: string;
-        project_id: string;
-        project_path: string;
-      }
-    | undefined;
+  const task = taskForImplementation(c.req.param("taskId"));
   if (!task) return c.json({ error: "task not found" }, 404);
 
   // Implementation runtime (ADR 0009): orchestrate the project's chosen agent
@@ -648,10 +569,14 @@ projects.post("/engine/tasks/:taskId/run", async (c) => {
   }
 
   const runId = randomUUID();
-  db.prepare(
-    "INSERT INTO agent_runs (id, project_id, task_id, model_connection_id, action, input_ref, status) VALUES (?, ?, ?, ?, 'implement', ?, 'running')",
-  ).run(runId, task.project_id, task.id, conn?.id ?? null, task.title.slice(0, 2000));
-  db.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(task.id);
+  insertImplementRun(
+    runId,
+    task.project_id,
+    task.id,
+    conn?.id ?? null,
+    task.title.slice(0, 2000),
+  );
+  setTaskStatus(task.id, "running");
 
   return streamSSE(c, async (stream) => {
     try {
@@ -689,17 +614,14 @@ projects.post("/engine/tasks/:taskId/run", async (c) => {
             ].join("\n"),
             onDelta,
           );
-      const insertArtifact = db.prepare(
-        "INSERT INTO artifacts (id, task_id, kind, uri, commit_sha) VALUES (?, ?, 'code', ?, ?)",
-      );
-      for (const file of out.files) insertArtifact.run(randomUUID(), task.id, file.path, out.commitSha);
-      db.prepare("UPDATE tasks SET status = 'done' WHERE id = ?").run(task.id);
-      db.prepare(
-        "UPDATE agent_runs SET status = 'succeeded', output_ref = ?, evidence = ? WHERE id = ?",
-      ).run(
+      for (const file of out.files) {
+        insertCodeArtifact(randomUUID(), task.id, file.path, out.commitSha);
+      }
+      setTaskStatus(task.id, "done");
+      succeedAgentRunWithEvidence(
+        runId,
         out.commitSha,
         `commit ${out.commitSha.slice(0, 7)}: ${out.files.map((f) => f.path).join(", ")}`,
-        runId,
       );
       await stream.writeSSE({
         event: "done",
@@ -710,11 +632,8 @@ projects.post("/engine/tasks/:taskId/run", async (c) => {
         }),
       });
     } catch (err) {
-      db.prepare("UPDATE tasks SET status = 'failed' WHERE id = ?").run(task.id);
-      db.prepare("UPDATE agent_runs SET status = 'failed', evidence = ? WHERE id = ?").run(
-        (err as Error).message,
-        runId,
-      );
+      setTaskStatus(task.id, "failed");
+      failAgentRun(runId, (err as Error).message);
       await stream.writeSSE({ event: "error", data: sseErrorPayload(err) });
     }
   });
@@ -728,20 +647,10 @@ projects.post("/engine/projects/:id/stages/:stage/approve", async (c) => {
     return c.json({ error: `unknown stage: ${stage}` }, 400);
   }
   const { approver } = await c.req.json<{ approver?: string }>().catch(() => ({}) as { approver?: string });
-  db.prepare(
-    "UPDATE stage_states SET gate_passed = 1, status = 'approved', approver = ? WHERE project_id = ? AND stage = ?",
-  ).run(approver ?? "user", project.id, stage);
-  if (stage === "scope") {
-    db.prepare(
-      "UPDATE requirements SET status = 'approved' WHERE project_id = ? AND status = 'awaiting_approval'",
-    ).run(project.id);
-  }
-  if (stage === "spec") {
-    db.prepare(
-      `UPDATE spec_documents SET approved_by = ? WHERE requirement_id IN
-       (SELECT id FROM requirements WHERE project_id = ?) AND approved_by IS NULL`,
-    ).run(approver ?? "user", project.id);
-  }
+  const who = approver ?? "user";
+  approveStage(project.id, stage, who);
+  if (stage === "scope") approveAwaitingRequirements(project.id);
+  if (stage === "spec") approveUnapprovedSpecs(project.id, who);
   return c.json({ ok: true });
 });
 
@@ -775,14 +684,7 @@ function syncTasksFromGit(projectId: string, projectPath: string): void {
   } catch {
     return; // empty repo or no git — nothing to sync
   }
-  const tasks = db
-    .prepare(
-      `SELECT t.id, t.feature_tag FROM tasks t
-       JOIN spec_documents sd ON sd.id = t.spec_id
-       JOIN requirements r ON r.id = sd.requirement_id
-       WHERE r.project_id = ? AND t.feature_tag IS NOT NULL`,
-    )
-    .all(projectId) as { id: string; feature_tag: string }[];
+  const tasks = listTaggedTasks(projectId);
   if (tasks.length === 0) return;
 
   // A project holding both "T012" and "T12" normalises them to one key. Those
@@ -797,13 +699,6 @@ function syncTasksFromGit(projectId: string, projectPath: string): void {
     byRef.set(ref, task);
   }
 
-  const hasArtifact = db.prepare(
-    "SELECT 1 FROM artifacts WHERE task_id = ? AND commit_sha = ? LIMIT 1",
-  );
-  const insertArtifact = db.prepare(
-    "INSERT INTO artifacts (id, task_id, kind, uri, commit_sha) VALUES (?, ?, 'code', ?, ?)",
-  );
-
   for (const line of log.split("\n")) {
     const [sha, subject = ""] = line.split("\t");
     if (!sha) continue;
@@ -815,8 +710,8 @@ function syncTasksFromGit(projectId: string, projectPath: string): void {
     for (const ref of refsForCommit(subject, null)) {
       const task = byRef.get(ref);
       if (!task) continue;
-      if (!hasArtifact.get(task.id, sha)) {
-        insertArtifact.run(randomUUID(), task.id, `git: ${subject.slice(0, 100)}`, sha);
+      if (!artifactExists(task.id, sha)) {
+        insertCodeArtifact(randomUUID(), task.id, `git: ${subject.slice(0, 100)}`, sha);
       }
     }
   }
@@ -833,43 +728,6 @@ projects.get("/engine/projects/:id/graph", (c) => {
     // sync is best-effort; the graph read must never fail because of it
   }
 
-  const stages = db
-    .prepare("SELECT stage, status, gate_passed, approver FROM stage_states WHERE project_id = ?")
-    .all(project.id);
-  const requirements = (
-    db
-      .prepare("SELECT id, title, description, status, created_at FROM requirements WHERE project_id = ?")
-      .all(project.id) as { id: string }[]
-  ).map((req) => ({
-    ...req,
-    specDocuments: (
-      db
-        .prepare(
-          "SELECT id, version, approved_by, created_at, content FROM spec_documents WHERE requirement_id = ?",
-        )
-        .all(req.id) as { id: string }[]
-    ).map((spec) => ({
-      ...spec,
-      tasks: (
-        db
-          .prepare("SELECT id, title, status, feature_tag, assigned_user_id FROM tasks WHERE spec_id = ?")
-          .all(spec.id) as { id: string }[]
-      ).map((task) => ({
-        ...task,
-        acceptanceCriteria: db
-          .prepare("SELECT id, text FROM acceptance_criteria WHERE task_id = ?")
-          .all(task.id),
-        artifacts: db
-          .prepare("SELECT id, kind, uri, commit_sha FROM artifacts WHERE task_id = ?")
-          .all(task.id),
-      })),
-    })),
-  }));
-  const agentRuns = db
-    .prepare(
-      "SELECT id, action, status, input_ref, output_ref, evidence, created_at FROM agent_runs WHERE project_id = ? ORDER BY created_at",
-    )
-    .all(project.id);
-
-  return c.json({ project, stages, requirements, agentRuns });
+  const graph = loadProjectGraph(project.id);
+  return c.json({ project, ...graph });
 });

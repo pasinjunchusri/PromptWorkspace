@@ -2,15 +2,14 @@
 "use client";
 
 import { useState } from "react";
-import { CLOUD_API_URL } from "@/lib/config";
+import { uploadProjectDocument } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import type { DocumentOut } from "@/lib/types";
 
-// Direct fetch, not apiFetch: this is a multipart upload, not JSON — apiFetch
-// always sets content-type: application/json, which would break the
-// boundary-encoded body. Mirrors apps/cloud/app/api/documents.py's
-// ALLOWED_MIMES exactly so the browser's file picker only offers files the
-// server will actually accept.
+// Multipart upload goes through uploadProjectDocument, which does not set
+// content-type: application/json — that header would break the boundary
+// body. Mirrors apps/cloud/app/api/documents.py's ALLOWED_MIMES exactly so
+// the browser's file picker only offers files the server will accept.
 const ACCEPTED_MIME = "text/markdown,text/plain,application/pdf";
 
 export function DocumentUpload({
@@ -32,13 +31,7 @@ export function DocumentUpload({
     setUploading(true);
     setError(null);
     try {
-      const body = new FormData();
-      body.append("file", file);
-      const res = await fetch(`${CLOUD_API_URL}/projects/${projectId}/documents`, {
-        method: "POST",
-        headers: authHeaders(),
-        body,
-      });
+      const res = await uploadProjectDocument(projectId, file, authHeaders());
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error((data as { detail?: string }).detail ?? `upload failed (${res.status})`);

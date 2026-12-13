@@ -7,7 +7,7 @@ import pty from "node-pty";
 import { chmodSync, existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { db } from "../db.ts";
+import { getProject } from "../persistence/index.ts";
 import { isAllowedOrigin } from "../security.ts";
 
 // pnpm strips the exec bit from node-pty's prebuilt spawn-helper, which makes
@@ -30,9 +30,7 @@ export function registerTerminal(app: Hono, upgradeWebSocket: UpgradeWebSocket):
   app.get(
     "/engine/projects/:id/terminal",
     upgradeWebSocket((c) => {
-      const project = db
-        .prepare("SELECT id, path FROM projects WHERE id = ?")
-        .get(c.req.param("id") ?? "") as { id: string; path: string } | undefined;
+      const project = getProject(c.req.param("id") ?? "");
 
       // Browsers always send Origin on the WS handshake and cannot forge it,
       // so a disallowed origin means a drive-by page — never spawn a shell for

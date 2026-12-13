@@ -110,6 +110,14 @@ class StageInputsUnavailable(RuntimeError):
 class Repository(abc.ABC):
     backend_name: str = "abstract"
 
+    def ping(self) -> bool:
+        """Confirm this backend can answer a trivial read.
+
+        The memory backend always can. Adapters that talk to a database
+        override this so `/health/ready` fails closed when persistence is down.
+        """
+        return True
+
     # -- workspaces ------------------------------------------------------- #
     @abc.abstractmethod
     def create_workspace(

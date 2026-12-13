@@ -11,10 +11,19 @@ vi.mock("@/lib/auth", () => ({
   useAuth: () => ({ authHeaders: () => ({ Authorization: "Bearer test" }) }),
 }));
 
-vi.mock("@/lib/api", () => ({
-  listDocuments: vi.fn().mockResolvedValue([]),
-  getStageDocument: vi.fn().mockResolvedValue({ id: null, stage: "specify", content: "", updated_at: null }),
-}));
+vi.mock("@/lib/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api")>();
+  return {
+    ...actual,
+    listDocuments: vi.fn().mockResolvedValue([]),
+    getStageDocument: vi.fn().mockResolvedValue({
+      id: null,
+      stage: "specify",
+      content: "",
+      updated_at: null,
+    }),
+  };
+});
 
 // Default admin=true so the pre-existing link-rendering tests below don't
 // need to know this mock exists. The two "non-admin" tests (finding 1) flip

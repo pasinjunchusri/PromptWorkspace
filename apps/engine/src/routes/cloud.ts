@@ -1,6 +1,14 @@
 import { Hono } from "hono";
 import { randomBytes, randomUUID } from "node:crypto";
-import { db } from "../db.ts";
+import {
+  deleteCloudLink,
+  getDiscussion,
+  getProject,
+  insertDiscussion,
+  listCloudIntegrationRows,
+  listDiscussions,
+  projectExists,
+} from "../persistence/index.ts";
 import { CLOUD_API_URL, CLOUD_WEB_URL, DEEP_LINK_SCHEME } from "../config.ts";
 import {
   cloudFetch,
@@ -222,9 +230,7 @@ cloud.get("/engine/workspaces/:id/members", (c) => {
 
 // Find the local project bound to a given cloud project id, if any.
 function findLocalProjectByCloudId(cloudProjectId: string): string | null {
-  const rows = db
-    .prepare("SELECT project_id, config FROM integrations WHERE kind = 'cloud'")
-    .all() as { project_id: string; config: string | null }[];
+  const rows = listCloudIntegrationRows();
   for (const r of rows) {
     if (!r.config) continue;
     try {
@@ -376,9 +382,7 @@ cloud.get("/engine/projects/:id/cloud-link", (c) => {
 
 cloud.post("/engine/projects/:id/cloud-link", async (c) => {
   const projectId = c.req.param("id");
-  const project = db.prepare("SELECT id, name FROM projects WHERE id = ?").get(projectId) as
-    | { id: string; name: string }
-    | undefined;
+  const project = getProject(projectId);
   if (!project) return c.json({ error: "project not found" }, 404);
 
   const body = await c.req.json<{ workspaceId?: string; cloudProjectId?: string }>();
@@ -408,9 +412,7 @@ cloud.post("/engine/projects/:id/cloud-link", async (c) => {
 });
 
 cloud.delete("/engine/projects/:id/cloud-link", (c) => {
-  db.prepare("DELETE FROM integrations WHERE project_id = ? AND kind = 'cloud'").run(
-    c.req.param("id"),
-  );
+  deleteCloudLink(c.req.param("id"));
   return c.json({ linked: false });
 });
 
@@ -445,22 +447,18 @@ cloud.get("/engine/projects/:id/discussions", (c) => {
   const parentNodeType = c.req.query("parentNodeType");
   const parentNodeId = c.req.query("parentNodeId");
 
-  let query = "SELECT id, project_id, parent_node_type, parent_node_id, author, body, source, updated_at FROM discussions WHERE project_id = ? AND deleted_at IS NULL";
-  const params: string[] = [projectId];
-  if (parentNodeType && parentNodeId) {
-    query += " AND parent_node_type = ? AND parent_node_id = ?";
-    params.push(parentNodeType, parentNodeId);
-  }
-  query += " ORDER BY updated_at ASC";
-
-  const rows = db.prepare(query).all(...params) as LocalDiscussion[];
+  const rows = listDiscussions(
+    projectId,
+    parentNodeType && parentNodeId
+      ? { parentNodeType, parentNodeId }
+      : undefined,
+  );
   return c.json({ discussions: rows });
 });
 
 cloud.post("/engine/projects/:id/discussions", async (c) => {
   const projectId = c.req.param("id");
-  const project = db.prepare("SELECT id FROM projects WHERE id = ?").get(projectId);
-  if (!project) return c.json({ error: "project not found" }, 404);
+  if (!projectExists(projectId)) return c.json({ error: "project not found" }, 404);
 
   const body = await c.req.json<{
     parentNodeType?: string;
@@ -476,10 +474,14 @@ cloud.post("/engine/projects/:id/discussions", async (c) => {
   // data is implicitly attributed to), or a placeholder when unlinked.
   const author = loadCloudSession()?.userId ?? "local";
   const id = randomUUID();
-  db.prepare(
-    `INSERT INTO discussions (id, project_id, parent_node_type, parent_node_id, author, body, source)
-     VALUES (?, ?, ?, ?, ?, ?, 'pz')`,
-  ).run(id, projectId, body.parentNodeType.trim(), body.parentNodeId.trim(), author, body.body.trim());
+  insertDiscussion(
+    id,
+    projectId,
+    body.parentNodeType.trim(),
+    body.parentNodeId.trim(),
+    author,
+    body.body.trim(),
+  );
 
   // The automatic full-graph push is retired (ADR 0020, plan 0012 M1), so
   // this reply is local-only until it reaches the cloud some other way.
@@ -492,10 +494,6 @@ cloud.post("/engine/projects/:id/discussions", async (c) => {
   // cloud's id. Reconciling local and cloud ids for pw-authored writes is
   // exactly the cache-vs-authority work plan 0012's M4 does for tasks;
   // give discussions the same treatment there instead of a narrower fix here.
-  const created = db
-    .prepare(
-      "SELECT id, project_id, parent_node_type, parent_node_id, author, body, source, updated_at FROM discussions WHERE id = ?",
-    )
-    .get(id) as LocalDiscussion;
+  const created = getDiscussion(id) as LocalDiscussion;
   return c.json(created, 201);
 });

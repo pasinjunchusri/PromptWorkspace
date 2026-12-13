@@ -67,17 +67,36 @@ function newRequestId(): string {
  * Adding a manual breadcrumb or context here would only create a second,
  * unscrubbed path for the same header.
  */
+/**
+ * Every cloud call leaves through here, including streams and multipart
+ * uploads. JSON callers use `apiFetch`, which sets `content-type` itself.
+ * Callers that must not send that header (a file upload) pass their own body
+ * and headers.
+ */
+export function apiFetchResponse(
+  path: string,
+  authHeaders: Record<string, string>,
+  init: RequestInit = {},
+): Promise<Response> {
+  return fetch(`${CLOUD_API_URL}${path}`, {
+    ...init,
+    headers: {
+      [REQUEST_ID_HEADER]: newRequestId(),
+      ...authHeaders,
+      ...((init.headers as Record<string, string>) ?? {}),
+    },
+  });
+}
+
 export async function apiFetch<T>(
   path: string,
   authHeaders: Record<string, string>,
   init: RequestInit = {},
 ): Promise<T> {
-  const res = await fetch(`${CLOUD_API_URL}${path}`, {
+  const res = await apiFetchResponse(path, authHeaders, {
     ...init,
     headers: {
       "content-type": "application/json",
-      [REQUEST_ID_HEADER]: newRequestId(),
-      ...authHeaders,
       ...((init.headers as Record<string, string>) ?? {}),
     },
   });
@@ -139,9 +158,9 @@ export async function fetchDocumentContent(
   documentId: string,
   authHeaders: Record<string, string>,
 ): Promise<Blob> {
-  const res = await fetch(
-    `${CLOUD_API_URL}/projects/${projectId}/documents/${documentId}/content`,
-    { headers: authHeaders },
+  const res = await apiFetchResponse(
+    `/projects/${projectId}/documents/${documentId}/content`,
+    authHeaders,
   );
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -339,8 +358,8 @@ export function createRepository(
 }
 
 // Plan 0027. Member-readable and answers `status: "none"` rather than 404
-// when the repository was never analyzed. The analysis itself is a POST that
-// streams (useRepoAnalysis.ts), so it has no wrapper here.
+// when the repository was never analyzed. The analysis stream is
+// openRepoAnalysis, used by useRepoAnalysis.ts.
 export function getRepoAnalysis(projectId: string, authHeaders: Record<string, string>) {
   return apiFetch<RepoAnalysisOut>(`/projects/${projectId}/repo-analysis`, authHeaders);
 }
@@ -381,6 +400,58 @@ export function reindexProject(projectId: string, authHeaders: Record<string, st
 // from an enqueue response.
 export function getIndexStatus(projectId: string, authHeaders: Record<string, string>) {
   return apiFetch<IndexStatus>(`/projects/${projectId}/assistant/index-status`, authHeaders);
+}
+
+export function openStageGeneration(
+  projectId: string,
+  stage: StageKind,
+  userInput: string,
+  authHeaders: Record<string, string>,
+): Promise<Response> {
+  return apiFetchResponse(`/projects/${projectId}/generate/${stage}`, authHeaders, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ user_input: userInput }),
+  });
+}
+
+export function openRepoAnalysis(
+  projectId: string,
+  authHeaders: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return apiFetchResponse(`/projects/${projectId}/repo-analysis`, authHeaders, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    signal,
+  });
+}
+
+export function openAssistantChat(
+  projectId: string,
+  question: string,
+  authHeaders: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return apiFetchResponse(`/projects/${projectId}/assistant/chat`, authHeaders, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ question }),
+    signal,
+  });
+}
+
+export function uploadProjectDocument(
+  projectId: string,
+  file: File,
+  authHeaders: Record<string, string>,
+): Promise<Response> {
+  const body = new FormData();
+  body.append("file", file);
+  return apiFetchResponse(`/projects/${projectId}/documents`, authHeaders, {
+    method: "POST",
+    body,
+  });
 }
 
 // Same enqueue-only contract as reindexProject, fanned out across every

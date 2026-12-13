@@ -14,19 +14,12 @@ import {
 } from "node:fs";
 import { join, dirname, resolve, relative, sep } from "node:path";
 import { execFileSync } from "node:child_process";
-import { db } from "../db.ts";
+import { getProjectPath } from "../persistence/index.ts";
 
 export const files = new Hono();
 
 const IGNORED = new Set([".git", "node_modules", ".DS_Store"]);
 const MAX_READ_BYTES = 2_000_000;
-
-function getProjectPath(id: string): string | null {
-  const row = db.prepare("SELECT path FROM projects WHERE id = ?").get(id) as
-    | { path: string }
-    | undefined;
-  return row?.path ?? null;
-}
 
 // Resolve a client-supplied relative path and refuse anything that escapes the
 // project root. A lexical resolve+startsWith blocks "../" traversal but NOT a
