@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ENGINE_PORT } from "../config.ts";
-import { dataDir } from "../db.ts";
+import { dataDir } from "../persistence/index.ts";
 import { commitFiles } from "./loop.ts";
 import { resolveAdapter, detectInstalledAgents } from "./adapters/index.ts";
 import { AgentError } from "./errors.ts";

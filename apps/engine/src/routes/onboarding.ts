@@ -1,16 +1,19 @@
 import { Hono } from "hono";
-import { db, getAppState } from "../db.ts";
-import { healthCheck, type ModelConnection } from "../gateway/index.ts";
+import {
+  clearModelVerified,
+  countVerifiedModelConnections,
+  getAppState,
+  getModelConnection,
+  markModelVerified,
+} from "../persistence/index.ts";
+import { healthCheck } from "../gateway/index.ts";
 
 export const onboarding = new Hono();
 
 // The BYOM cold-start gate (architecture §3.4): `satisfied` requires at least
 // one live, health-checked connection — a stored-but-dead key never counts.
 function currentState(): "not_started" | "in_progress" | "satisfied" {
-  const verified = db
-    .prepare("SELECT COUNT(*) AS n FROM model_connections WHERE verified_at IS NOT NULL")
-    .get() as { n: number };
-  if (verified.n > 0) return "satisfied";
+  if (countVerifiedModelConnections() > 0) return "satisfied";
   return (getAppState("model_onboarding_state") as "not_started" | "in_progress" | null) ??
     "not_started";
 }
@@ -19,19 +22,15 @@ onboarding.get("/engine/onboarding/state", (c) => c.json({ state: currentState()
 
 onboarding.post("/engine/onboarding/verify", async (c) => {
   const { connectionId } = await c.req.json<{ connectionId?: string }>();
-  const conn = db
-    .prepare(
-      "SELECT id, role, mode, provider, endpoint, model, credential_ref, verified_at FROM model_connections WHERE id = ?",
-    )
-    .get(connectionId ?? "") as ModelConnection | undefined;
+  const conn = getModelConnection(connectionId ?? "");
   if (!conn) return c.json({ error: "connection not found" }, 404);
 
   try {
     await healthCheck(conn);
-    db.prepare("UPDATE model_connections SET verified_at = datetime('now') WHERE id = ?").run(conn.id);
+    markModelVerified(conn.id);
     return c.json({ healthy: true });
   } catch (err) {
-    db.prepare("UPDATE model_connections SET verified_at = NULL WHERE id = ?").run(conn.id);
+    clearModelVerified(conn.id);
     return c.json({ healthy: false, error: (err as Error).message }, 422);
   }
 });

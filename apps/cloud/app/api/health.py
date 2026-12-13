@@ -1,8 +1,13 @@
-"""Health / readiness endpoints."""
+"""Health / readiness endpoints.
+
+`/health` stays the in-process snapshot existing monitors already parse.
+`/health/live` answers before any dependency is touched. `/health/ready`
+asks the repository to confirm persistence, and returns 503 when it cannot.
+"""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app import __version__
 from app.capacity import capacity_snapshot
@@ -11,6 +16,22 @@ from app.dependencies import get_repository
 from app.models.schemas import utcnow
 
 router = APIRouter(tags=["health"])
+
+
+@router.get("/health/live")
+def live() -> dict:
+    return {"status": "ok", "service": "promptworkspace-cloud", "version": __version__}
+
+
+@router.get("/health/ready")
+def ready(repo: Repository = Depends(get_repository)) -> dict:
+    try:
+        ok = repo.ping()
+    except Exception as exc:  # noqa: BLE001 — readiness must not leak driver errors
+        raise HTTPException(status_code=503, detail="persistence_unavailable") from exc
+    if not ok:
+        raise HTTPException(status_code=503, detail="persistence_unavailable")
+    return {"status": "ok", "backend": repo.backend_name}
 
 
 @router.get("/health")

@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { BackupError, backupDir, createBackup, listBackups } from "../backup.ts";
-import { dbFilePath } from "../db.ts";
+import { dbFilePath } from "../persistence/index.ts";
 
 export const backups = new Hono();
 

@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { openAssistantChat } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { CLOUD_API_URL } from "@/lib/config";
 import { parseFrames } from "@/lib/sse";
 import type { Citation, LineageFacts, RetrievalNotice } from "@/lib/types";
 
@@ -67,12 +67,7 @@ export function useAssistantChat(projectId: string) {
       abort.current = controller;
 
       try {
-        const res = await fetch(`${CLOUD_API_URL}/projects/${projectId}/assistant/chat`, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...authHeaders() },
-          body: JSON.stringify({ question }),
-          signal: controller.signal,
-        });
+        const res = await openAssistantChat(projectId, question, authHeaders(), controller.signal);
 
         if (!res.ok || !res.body) {
           const body = await res.json().catch(() => ({}));

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CLOUD_API_URL } from "@/lib/config";
+import { openRepoAnalysis } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { parseFrames } from "@/lib/sse";
 import type { GenerateErrorEvent, RepoAnalysisDoneEvent, RepoAnalysisOut } from "@/lib/types";
@@ -44,11 +44,7 @@ export function useRepoAnalysis(
     setError(null);
 
     try {
-      const res = await fetch(`${CLOUD_API_URL}/projects/${projectId}/repo-analysis`, {
-        method: "POST",
-        headers: { "content-type": "application/json", ...authHeaders() },
-        signal: controller.signal,
-      });
+      const res = await openRepoAnalysis(projectId, authHeaders(), controller.signal);
 
       // Every refusal — role, project state, GitHub access, model, budget —
       // arrives here as a plain JSON `detail`, before the stream opens.

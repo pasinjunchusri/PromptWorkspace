@@ -6,7 +6,30 @@
 // column-shape conflict to resolve first (a wholly new local table, nothing
 // to reconcile against). Every other entity stays push-only, unchanged.
 import { randomUUID } from "node:crypto";
-import { db, getAppState, setAppState } from "../db.ts";
+import {
+  deleteCriteriaForTask,
+  getAppState,
+  insertCriterion,
+  listAgentRunsForSnapshot,
+  listArtifactsForSnapshot,
+  listCloudProjectIds,
+  listCriteriaTexts,
+  listPzDiscussions,
+  listRequirementsForSnapshot,
+  listSpecDocumentsForSnapshot,
+  listTasksForSnapshot,
+  projectName,
+  readCloudLinkConfig,
+  setAppState,
+  updateTaskAssignee,
+  upsertAgentRun,
+  upsertArtifact,
+  upsertCloudLink,
+  upsertLocalDiscussion,
+  upsertRequirement,
+  upsertSpecDocument,
+  upsertTask,
+} from "../persistence/index.ts";
 import { cloudFetch, CloudHttpError } from "../cloudClient.ts";
 
 export const CLOUD_SYNC_POLL_SECONDS = Number(process.env.CLOUD_SYNC_POLL_SECONDS ?? 20);
@@ -49,28 +72,14 @@ export type CloudLinkConfig = {
 };
 
 export function getCloudLink(projectId: string): CloudLinkConfig | null {
-  const row = db
-    .prepare("SELECT config FROM integrations WHERE project_id = ? AND kind = 'cloud'")
-    .get(projectId) as { config: string | null } | undefined;
-  return row?.config ? (JSON.parse(row.config) as CloudLinkConfig) : null;
+  const config = readCloudLinkConfig(projectId);
+  return config ? (JSON.parse(config) as CloudLinkConfig) : null;
 }
 
 // Upsert the per-project cloud link row (kind='cloud' in `integrations`). Used
 // by the cloud-link route and by workspace-scoped project creation.
 export function writeCloudLink(localProjectId: string, config: CloudLinkConfig): void {
-  const existing = db
-    .prepare("SELECT id FROM integrations WHERE project_id = ? AND kind = 'cloud'")
-    .get(localProjectId) as { id: string } | undefined;
-  if (existing) {
-    db.prepare("UPDATE integrations SET config = ? WHERE id = ?").run(
-      JSON.stringify(config),
-      existing.id,
-    );
-  } else {
-    db.prepare(
-      "INSERT INTO integrations (id, project_id, kind, config, required) VALUES (?, ?, 'cloud', ?, 0)",
-    ).run(randomUUID(), localProjectId, JSON.stringify(config));
-  }
+  upsertCloudLink(localProjectId, randomUUID(), JSON.stringify(config));
 }
 
 // Resolve a pending link into a real cloud project. A project born into a
@@ -82,13 +91,11 @@ export async function ensureCloudProject(localProjectId: string): Promise<string
   const link = getCloudLink(localProjectId);
   if (!link) return null;
   if (link.project_id) return link.project_id;
-  const project = db
-    .prepare("SELECT name FROM projects WHERE id = ?")
-    .get(localProjectId) as { name: string } | undefined;
-  if (!project) return null;
+  const name = projectName(localProjectId);
+  if (!name) return null;
   const created = await cloudFetch<{ id: string }>("/projects", {
     method: "POST",
-    body: JSON.stringify({ name: project.name, workspace_id: link.workspace_id }),
+    body: JSON.stringify({ name, workspace_id: link.workspace_id }),
   });
   writeCloudLink(localProjectId, { workspace_id: link.workspace_id, project_id: created.id });
   return created.id;
@@ -111,24 +118,14 @@ function markLinkBroken(localProjectId: string, reason: string): void {
 }
 
 function linkedProjectIds(): string[] {
-  return (
-    db.prepare("SELECT project_id FROM integrations WHERE kind = 'cloud'").all() as {
-      project_id: string;
-    }[]
-  )
-    .map((r) => r.project_id)
-    .filter((id) => !getCloudLink(id)?.broken_at);
+  return listCloudProjectIds().filter((id) => !getCloudLink(id)?.broken_at);
 }
 
 // Assemble a full snapshot of one local project's graph in apps/cloud's
 // GraphUpsertRequest shape. Local ids are pushed as-is as the cloud entity
 // ids — no id-mapping table needed, the cloud accepts a client-supplied id.
 function assembleSnapshot(localProjectId: string, cloudProjectId: string) {
-  const requirements = (
-    db
-      .prepare("SELECT id, title, description, status FROM requirements WHERE project_id = ?")
-      .all(localProjectId) as { id: string; title: string; description: string; status: string }[]
-  ).map((r) => ({
+  const requirements = listRequirementsForSnapshot(localProjectId).map((r) => ({
     id: r.id,
     project_id: cloudProjectId,
     title: r.title,
@@ -136,22 +133,7 @@ function assembleSnapshot(localProjectId: string, cloudProjectId: string) {
     status: REQUIREMENT_STATUS_TO_CLOUD[r.status] ?? "draft",
   }));
 
-  const specDocuments = (
-    db
-      .prepare(
-        `SELECT sd.id, sd.requirement_id, sd.content, sd.version, sd.approved_by
-         FROM spec_documents sd
-         JOIN requirements r ON sd.requirement_id = r.id
-         WHERE r.project_id = ?`,
-      )
-      .all(localProjectId) as {
-      id: string;
-      requirement_id: string;
-      content: string;
-      version: number;
-      approved_by: string | null;
-    }[]
-  ).map((sd) => ({
+  const specDocuments = listSpecDocumentsForSnapshot(localProjectId).map((sd) => ({
     id: sd.id,
     project_id: cloudProjectId,
     requirement_id: sd.requirement_id,
@@ -161,27 +143,11 @@ function assembleSnapshot(localProjectId: string, cloudProjectId: string) {
     approved_by: sd.approved_by,
   }));
 
-  const taskRows = db
-    .prepare(
-      `SELECT t.id, t.spec_id, t.title, t.status, t.feature_tag
-       FROM tasks t
-       JOIN spec_documents sd ON t.spec_id = sd.id
-       JOIN requirements r ON sd.requirement_id = r.id
-       WHERE r.project_id = ?`,
-    )
-    .all(localProjectId) as {
-    id: string;
-    spec_id: string;
-    title: string;
-    status: string;
-    feature_tag: string | null;
-  }[];
+  const taskRows = listTasksForSnapshot(localProjectId);
 
   const criteriaByTask = new Map<string, { text: string }[]>();
   for (const t of taskRows) {
-    const rows = db
-      .prepare("SELECT text FROM acceptance_criteria WHERE task_id = ?")
-      .all(t.id) as { text: string }[];
+    const rows = listCriteriaTexts(t.id);
     if (rows.length) criteriaByTask.set(t.id, rows);
   }
 
@@ -200,24 +166,7 @@ function assembleSnapshot(localProjectId: string, cloudProjectId: string) {
     // pullProjectTaskAssignments (below) is the sole writer of the local column.
   }));
 
-  const artifacts = (
-    db
-      .prepare(
-        `SELECT a.id, a.task_id, a.kind, a.uri, a.commit_sha
-         FROM artifacts a
-         JOIN tasks t ON a.task_id = t.id
-         JOIN spec_documents sd ON t.spec_id = sd.id
-         JOIN requirements r ON sd.requirement_id = r.id
-         WHERE r.project_id = ?`,
-      )
-      .all(localProjectId) as {
-      id: string;
-      task_id: string;
-      kind: string;
-      uri: string;
-      commit_sha: string | null;
-    }[]
-  ).map((a) => ({
+  const artifacts = listArtifactsForSnapshot(localProjectId).map((a) => ({
     id: a.id,
     project_id: cloudProjectId,
     task_id: a.task_id,
@@ -226,23 +175,7 @@ function assembleSnapshot(localProjectId: string, cloudProjectId: string) {
     commit_sha: a.commit_sha,
   }));
 
-  const agentRuns = (
-    db
-      .prepare(
-        `SELECT ar.id, ar.task_id, ar.action, ar.status, ar.evidence, mc.role AS model_role
-         FROM agent_runs ar
-         LEFT JOIN model_connections mc ON ar.model_connection_id = mc.id
-         WHERE ar.project_id = ?`,
-      )
-      .all(localProjectId) as {
-      id: string;
-      task_id: string | null;
-      action: string;
-      status: string;
-      evidence: string | null;
-      model_role: string | null;
-    }[]
-  )
+  const agentRuns = listAgentRunsForSnapshot(localProjectId)
     // agent_runs.task_id is nullable locally (cleared when its task is
     // deleted, see routes/projects.ts) but required by the cloud entity —
     // a run with no task left doesn't have anywhere to sync to.
@@ -262,22 +195,7 @@ function assembleSnapshot(localProjectId: string, cloudProjectId: string) {
   // cloud (pullProjectDiscussions below), not authored here; re-pushing them
   // back would be a harmless but pointless echo (same shape as tasks
   // omitting pmo-owned assignee/sprint above).
-  const discussions = (
-    db
-      .prepare(
-        `SELECT id, parent_node_type, parent_node_id, author, body, source, deleted_at
-         FROM discussions WHERE project_id = ? AND source = 'pz'`,
-      )
-      .all(localProjectId) as {
-      id: string;
-      parent_node_type: string;
-      parent_node_id: string;
-      author: string;
-      body: string;
-      source: string;
-      deleted_at: string | null;
-    }[]
-  ).map((d) => ({
+  const discussions = listPzDiscussions(localProjectId).map((d) => ({
     id: d.id,
     project_id: cloudProjectId,
     parent_node_type: d.parent_node_type,
@@ -409,19 +327,6 @@ type CloudDiscussion = {
   deleted_at: string | null;
 };
 
-const upsertLocalDiscussion = db.prepare(`
-  INSERT INTO discussions (id, project_id, parent_node_type, parent_node_id, author, body, source, deleted_at, updated_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-  ON CONFLICT(id) DO UPDATE SET
-    parent_node_type = excluded.parent_node_type,
-    parent_node_id = excluded.parent_node_id,
-    author = excluded.author,
-    body = excluded.body,
-    source = excluded.source,
-    deleted_at = excluded.deleted_at,
-    updated_at = excluded.updated_at
-`);
-
 function pullCursorKey(localProjectId: string): string {
   return `discussions_pull_cursor:${localProjectId}`;
 }
@@ -445,7 +350,7 @@ export async function pullProjectDiscussions(localProjectId: string): Promise<vo
   });
 
   for (const d of res.discussions) {
-    upsertLocalDiscussion.run(
+    upsertLocalDiscussion(
       d.id,
       localProjectId,
       d.parent_node_type,
@@ -458,8 +363,6 @@ export async function pullProjectDiscussions(localProjectId: string): Promise<vo
   }
   if (res.cursor) setAppState(pullCursorKey(localProjectId), res.cursor);
 }
-
-const updateLocalTaskAssignee = db.prepare("UPDATE tasks SET assigned_user_id = ? WHERE id = ?");
 
 function assignmentsPullCursorKey(localProjectId: string): string {
   return `assignments_pull_cursor:${localProjectId}`;
@@ -484,7 +387,7 @@ export async function pullProjectTaskAssignments(localProjectId: string): Promis
   for (const t of res.tasks) {
     // Only updates a row that already exists locally; a task the engine has
     // never seen is created by the normal generate path / hydrate, not here.
-    updateLocalTaskAssignee.run(t.assigned_user_id ?? null, t.id);
+    updateTaskAssignee(t.assigned_user_id ?? null, t.id);
   }
   if (res.cursor) setAppState(assignmentsPullCursorKey(localProjectId), res.cursor);
 }
@@ -569,51 +472,12 @@ type CloudGraphPage = {
   has_more: boolean;
 };
 
-const upsertRequirement = db.prepare(`
-  INSERT INTO requirements (id, project_id, title, description, status)
-  VALUES (?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    title = excluded.title, description = excluded.description, status = excluded.status
-`);
-const upsertSpecDocument = db.prepare(`
-  INSERT INTO spec_documents (id, requirement_id, content, version, approved_by)
-  VALUES (?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    content = excluded.content, version = excluded.version, approved_by = excluded.approved_by
-`);
-const upsertTask = db.prepare(`
-  INSERT INTO tasks (id, spec_id, title, status, feature_tag, assigned_user_id)
-  VALUES (?, ?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    spec_id = excluded.spec_id, title = excluded.title,
-    status = excluded.status, feature_tag = excluded.feature_tag,
-    assigned_user_id = excluded.assigned_user_id
-`);
-const deleteCriteriaForTask = db.prepare("DELETE FROM acceptance_criteria WHERE task_id = ?");
-const insertCriterion = db.prepare(
-  "INSERT INTO acceptance_criteria (id, task_id, text) VALUES (?, ?, ?)",
-);
-const upsertArtifact = db.prepare(`
-  INSERT INTO artifacts (id, task_id, kind, uri, commit_sha)
-  VALUES (?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    task_id = excluded.task_id, kind = excluded.kind,
-    uri = excluded.uri, commit_sha = excluded.commit_sha
-`);
-const upsertAgentRun = db.prepare(`
-  INSERT INTO agent_runs (id, project_id, task_id, action, status, evidence)
-  VALUES (?, ?, ?, ?, ?, ?)
-  ON CONFLICT(id) DO UPDATE SET
-    task_id = excluded.task_id, action = excluded.action,
-    status = excluded.status, evidence = excluded.evidence
-`);
-
 // Apply one drained page of the cloud graph into local SQLite (dumb replica).
 // Cloud entity ids ARE the local ids (the push uses local ids as cloud ids),
 // so a bootstrap on a fresh device reconstructs the same id space.
 function applyGraphPage(localProjectId: string, page: CloudGraphPage): void {
   for (const r of page.requirements) {
-    upsertRequirement.run(
+    upsertRequirement(
       r.id,
       localProjectId,
       r.title,
@@ -622,11 +486,11 @@ function applyGraphPage(localProjectId: string, page: CloudGraphPage): void {
     );
   }
   for (const sd of page.spec_documents) {
-    upsertSpecDocument.run(sd.id, sd.requirement_id, sd.content ?? "", sd.version ?? 1, sd.approved_by);
+    upsertSpecDocument(sd.id, sd.requirement_id, sd.content ?? "", sd.version ?? 1, sd.approved_by);
   }
   for (const t of page.tasks) {
     if (!t.spec_id) continue; // a task with no spec has no local parent to attach to
-    upsertTask.run(
+    upsertTask(
       t.id,
       t.spec_id,
       t.title,
@@ -636,13 +500,13 @@ function applyGraphPage(localProjectId: string, page: CloudGraphPage): void {
     );
     // acceptance_criteria are embedded (not separately keyed) in the cloud
     // shape — replace the local set wholesale, minting fresh local ids.
-    deleteCriteriaForTask.run(t.id);
+    deleteCriteriaForTask(t.id);
     for (const c of t.acceptance_criteria ?? []) {
-      insertCriterion.run(randomUUID(), t.id, c.text);
+      insertCriterion(randomUUID(), t.id, c.text);
     }
   }
   for (const a of page.artifacts) {
-    upsertArtifact.run(a.id, a.task_id, a.kind, a.uri, a.commit_sha);
+    upsertArtifact(a.id, a.task_id, a.kind, a.uri, a.commit_sha);
   }
   for (const ar of page.agent_runs) {
     // local `evidence` is free text; cloud's is a dict — reverse the push's
@@ -653,10 +517,10 @@ function applyGraphPage(localProjectId: string, page: CloudGraphPage): void {
         : ar.evidence && Object.keys(ar.evidence).length
           ? JSON.stringify(ar.evidence)
           : null;
-    upsertAgentRun.run(ar.id, localProjectId, ar.task_id, ar.action, ar.status, note);
+    upsertAgentRun(ar.id, localProjectId, ar.task_id, ar.action, ar.status, note);
   }
   for (const d of page.discussions) {
-    upsertLocalDiscussion.run(
+    upsertLocalDiscussion(
       d.id,
       localProjectId,
       d.parent_node_type,

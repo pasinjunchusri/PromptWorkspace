@@ -15,7 +15,7 @@
 
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { db, dataDir } from "./db.ts";
+import { dataDir, vacuumDatabase } from "./persistence/index.ts";
 import { log } from "./logger.ts";
 
 export type BackupInfo = {
@@ -78,7 +78,7 @@ export function createBackup(destPath?: string, now: Date = new Date()): BackupI
   try {
     // The filename in VACUUM INTO is an SQL expression, so it binds like any
     // other parameter — no string interpolation, no quote-escaping problem.
-    db.prepare("VACUUM INTO ?").run(dest);
+    vacuumDatabase(dest);
   } catch (err) {
     throw new BackupError(
       `Could not write the backup to "${dest}": ${(err as Error).message}`,

@@ -4,7 +4,7 @@
 // integration most agents need.
 import { Hono } from "hono";
 import { AGENTS } from "../agent/adapters/index.ts";
-import { getAppState, setAppState } from "../db.ts";
+import { getAppState, setAppState } from "../persistence/index.ts";
 
 export const agents = new Hono();
 

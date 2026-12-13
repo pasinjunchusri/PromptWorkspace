@@ -1,17 +1,21 @@
 import { Hono } from "hono";
 import { randomUUID } from "node:crypto";
-import { db, setAppState } from "../db.ts";
+import {
+  clearModelCredential,
+  clearVerifiedRole,
+  credentialRefsOfVerifiedRole,
+  insertVerifiedModelConnection,
+  listModelConnections,
+  modelCredentialRef,
+  setAppState,
+} from "../persistence/index.ts";
 import { storeSecret, deleteSecret } from "../keychain.ts";
 import { chat, healthCheck, type ModelConnection } from "../gateway/index.ts";
 
 export const models = new Hono();
 
 function listConnections(): ModelConnection[] {
-  return db
-    .prepare(
-      "SELECT id, role, mode, provider, endpoint, model, credential_ref, verified_at FROM model_connections ORDER BY created_at",
-    )
-    .all() as ModelConnection[];
+  return listModelConnections();
 }
 
 export function connectionForRole(role: string): ModelConnection | undefined {
@@ -115,22 +119,20 @@ models.post("/engine/models/connect", async (c) => {
   // verifies. We deactivate (clear verified_at) rather than delete, because
   // agent_runs.model_connection_id references these rows (FK enforced) and we
   // keep the run history. Drop the superseded secrets so they don't dangle.
-  const superseded = db
-    .prepare(
-      "SELECT credential_ref FROM model_connections WHERE role = ? AND verified_at IS NOT NULL",
-    )
-    .all(conn.role) as { credential_ref: string | null }[];
+  const superseded = credentialRefsOfVerifiedRole(conn.role);
   for (const prior of superseded) {
     if (prior.credential_ref) deleteSecret(prior.credential_ref);
   }
-  db.prepare(
-    "UPDATE model_connections SET verified_at = NULL, credential_ref = NULL WHERE role = ? AND verified_at IS NOT NULL",
-  ).run(conn.role);
-
-  db.prepare(
-    `INSERT INTO model_connections (id, role, mode, provider, endpoint, model, credential_ref, verified_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-  ).run(id, conn.role, conn.mode, conn.provider, conn.endpoint, conn.model, credentialRef);
+  clearVerifiedRole(conn.role);
+  insertVerifiedModelConnection(
+    id,
+    conn.role,
+    conn.mode,
+    conn.provider,
+    conn.endpoint,
+    conn.model,
+    credentialRef,
+  );
 
   setAppState("model_onboarding_state", "satisfied");
   return c.json({ id, verified: true });
@@ -143,16 +145,11 @@ models.post("/engine/models/connect", async (c) => {
 // secret.
 models.delete("/engine/models/:id", (c) => {
   const id = c.req.param("id");
-  const row = db
-    .prepare("SELECT credential_ref FROM model_connections WHERE id = ?")
-    .get(id) as { credential_ref: string | null } | undefined;
+  const row = modelCredentialRef(id);
   if (!row) return c.json({ error: "connection not found" }, 404);
 
   if (row.credential_ref) deleteSecret(row.credential_ref);
-
-  db.prepare(
-    "UPDATE model_connections SET verified_at = NULL, credential_ref = NULL WHERE id = ?",
-  ).run(id);
+  clearModelCredential(id);
 
   return c.json({ ok: true });
 });

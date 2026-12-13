@@ -1,3 +1,6 @@
+// Local SQLite schema and connection. This module is the data-tier handle.
+// Application code (routes, sync, cloud client) imports ../persistence instead
+// and does not prepare statements against `db`.
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
